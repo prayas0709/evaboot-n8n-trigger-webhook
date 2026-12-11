@@ -1,0 +1,59 @@
+diff --git a/nodes/Evaboot/EvabootTrigger.node.ts b/nodes/Evaboot/EvabootTrigger.node.ts
+index 6ebfc39..97f2724 100644
+--- a/nodes/Evaboot/EvabootTrigger.node.ts
++++ b/nodes/Evaboot/EvabootTrigger.node.ts
+@@ -121,13 +121,7 @@ export class EvabootTrigger implements INodeType {
+ 			async create(this: IHookFunctions): Promise<boolean> {
+ 				const url = this.getNodeWebhookUrl('default') as string;
+ 				const event = this.getNodeParameter('event') as string;
+-				// Evaboot returns an existing destination for the same URL unchanged, with its
+-				// old secret and status. Remove the one this node saved so a fresh row is created.
+ 				const saved = registrations(this)[url];
+-				if (saved) {
+-					await evabootRequest(this, 'DELETE', `${saved.id}/`);
+-					delete registrations(this)[url];
+-				}
+ 				const secret = randomString(40);
+ 				const body: IDataObject = {
+ 					type: 'n8n',
+@@ -139,14 +133,35 @@ export class EvabootTrigger implements INodeType {
+ 					kind: KINDS[event],
+ 					label: `n8n: ${this.getWorkflow().name ?? 'workflow'}`,
+ 				};
+-				const response = await evabootRequest(this, 'POST', '', body);
++				const register = async () => evabootRequest(this, 'POST', '', body);
++				const isTaken = (res: Awaited<ReturnType<typeof register>>) => {
++					const row = res.body.integration as IDataObject | undefined;
++					return (
++						res.statusCode === 409 ||
++						(res.statusCode === 200 &&
++							(res.body.scope_unchanged === true || !row || row.status !== 'active'))
++					);
++				};
++				// Register first and keep the destination this node already saved. Deleting it
++				// up front means a refused registration leaves the workflow with no webhook at
++				// all. Only the row that holds this URL can be the one blocking us, so drop it
++				// and retry once when the server says the URL is taken or hands back the old row.
++				let response = await register();
++				const blockedBySaved =
++					saved &&
++					(response.statusCode === 409 ||
++						(response.statusCode === 200 &&
++							((response.body.integration as IDataObject | undefined)?.id === saved.id ||
++								response.body.scope_unchanged === true)));
++				if (blockedBySaved) {
++					await evabootRequest(this, 'DELETE', `${saved.id}/`);
++					delete registrations(this)[url];
++					response = await register();
++				}
+ 				const integration = response.body.integration as IDataObject | undefined;
+ 				// 409, a different scope, or an inactive row: a destination this node did not
+ 				// save already uses the URL, and Evaboot will not replace it.
+-				const taken =
+-					response.statusCode === 409 ||
+-					(response.statusCode === 200 &&
+-						(response.body.scope_unchanged === true || integration?.status !== 'active'));
++				const taken = isTaken(response);
+ 				if (response.statusCode !== 200 || !integration || taken) {
+ 					throw new NodeApiError(this.getNode(), response.body as never, {
+ 						message: 'Evaboot could not register the webhook',
